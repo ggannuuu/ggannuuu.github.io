@@ -1,0 +1,228 @@
+<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width,initial-scale=1">
+<title>NeRF Application for Smart Farm | Geonwoo Kim</title>
+<meta name="description" content="A lightweight neural radiance field that reconstructs crops in 3D from ordinary images.">
+<meta property="og:title" content="NeRF Application for Smart Farm | Geonwoo Kim">
+<meta property="og:description" content="A lightweight neural radiance field that reconstructs crops in 3D from ordinary images.">
+<meta property="og:type" content="website">
+<link rel="icon" href="../../assets/icon.svg" type="image/svg+xml">
+<link rel="preload" href="../../assets/font/source-sans.woff2" as="font" type="font/woff2" crossorigin>
+<link rel="stylesheet" href="../../assets/style.css">
+</head>
+<body>
+<a class="skip" href="#main">Skip to content</a>
+<p class="home"><a href="../../">Geonwoo Kim</a></p>
+<main id="main">
+<article class="article">
+<h1>NeRF Application for Smart Farm</h1>
+<p class="meta">Distributed Autonomous Systems Lab, UIUC, 2024 (<a href="https://github.com/ggannuuu/NeRF_SmartFarm">code on GitHub</a>)</p>
+<div class="cover"><img class="small" src="../../assets/img/nerf/tomato.webp" alt="Rotating 3D rendering of a tomato plant reconstructed by NeRF" width="200" height="200"></div>
+<div class="prose">
+<p>I explored how <strong>Neural Radiance Fields (NeRF)</strong> can redefine 3D perception for autonomous systems operating in unstructured, real-world environments. This project involved building <strong>high-fidelity spatial reconstruction pipelines</strong> that allowed robots to accurately perceive plants, obstacles, and terrain—achieving levels of environmental awareness that traditional LiDAR and stereo vision systems could not match.</p>
+<h2>Key Contributions</h2>
+<ul>
+<li><strong>Model Implementation:</strong> Built and optimized NeRF models in PyTorch to reconstruct 3D scenes, tuning positional encoding and hierarchical sampling parameters for real-time rendering performance</li>
+<li><strong>Data Loader Development:</strong> Built a <strong>custom data-loading pipeline</strong> to preprocess RGB images and camera poses into ray batches, enabling efficient training and visualization</li>
+<li><strong>Training &amp; Testing Pipeline:</strong> Trained and validated the model on agricultural datasets, tuning parameters for real-time rendering and comparing performance across lighting and environmental conditions</li>
+</ul>
+<p>This project advanced my understanding of how <strong>machine learning and computer vision frameworks</strong> can transform raw image data into structured, actionable perception for autonomous systems. By integrating NeRF-based 3D reconstruction with robotic navigation, I learned how high-fidelity scene understanding enhances both accuracy and decision-making in unstructured environments. The experience strengthened my research foundation in <strong>robotic perception and adaptive intelligence</strong>, which I aim to extend toward scalable, human-centered applications.</p>
+<figure><img src="../../assets/img/nerf/convergence.webp" alt="Rendered tomato plant sharpening over training epochs" width="425" height="436" loading=lazy><figcaption>Convergence of NeRF over 50 Epochs</figcaption></figure>
+<h2>Motivation</h2>
+<p>Smart farmers face increasing labor shortages and rising operational costs, while existing crop-monitoring systems depend on expensive sensors and dense measurements that limit scalability. Lightweight NeRF-based 3D perception was explored as a low-cost alternative for reconstructing detailed plant structure from sparse visual data in real agricultural environments.</p>
+<h2>Method</h2>
+<details><summary><strong>Dataloader:</strong> I built a NeRF-specific data loader that converts each image and its 4×4 camera pose into <strong>per-pixel camera rays</strong> (rays_o, rays_d) and <strong>RGB targets</strong>.</summary>
+<pre><code>class Dataloader(Dataset):
+    def __init__(
+        self,
+        datadir,
+        json_dir='transforms_train.json',
+        img_dir='train/',
+        batch_size=256,
+        H=400,
+        W=400
+    ):
+        # Load Blender-style metadata
+        meta = json.loads(open(datadir + json_dir, "r").read())
+        frames = meta['frames']
+        camera_angle_x = meta['camera_angle_x']
+        # Collect file paths and 4×4 poses
+        file_paths, poses = [], []
+        for fr in frames:
+            file_paths.append((datadir + fr['file_path']).replace('\\', '/'))
+            poses.append(fr['transform_matrix'])
+        # Build global ray tensors across all images
+        rays_o_all, rays_d_all, rgb_all = [], [], []
+        for img_path, pose in zip(file_paths, poses):
+            rays_o, rays_d, rgb = read_data(img_path, pose, camera_angle_x, H, W)
+            rays_o_all.append(rays_o)
+            rays_d_all.append(rays_d)
+            rgb_all.append(rgb)
+        # Flatten: (N_imgs * H * W, 3)
+        self.rays_o = torch.cat(rays_o_all)
+        self.rays_d = torch.cat(rays_d_all)
+        self.target_px_values = torch.cat(rgb_all)
+        self.size = self.rays_o.shape[0]
+        self.batch_size = batch_size
+        self.H = H
+        self.W = W
+    def __len__(self):
+        # number of mini-batches this dataset emits
+        return (self.size + self.batch_size - 1) // self.batch_size
+    def __getitem__(self, idx):
+        s = idx * self.batch_size
+        e = min(s + self.batch_size, self.size)
+        return {
+            'rays_o': self.rays_o[s:e],                 # (B, 3)
+            'rays_d': self.rays_d[s:e],                 # (B, 3)
+            'target_px_values': self.target_px_values[s:e]  # (B, 3)
+        }</code></pre>
+<p>For every frame, <code>read_data(...)</code> computes a focal length from the camera FOV, generates per-pixel directions via a pinhole model, transforms those directions into <strong>world coordinates</strong> using the camera-to-world pose, and flattens everything into <strong>GPU-friendly mini-batches of rays</strong>. The <code>Dataloader</code> then concatenates rays from all images and <strong>emits contiguous ray batches</strong> during training—this avoids per-image loops in the training step and keeps the pipeline fast and simple.</p>
+</details>
+<details><summary><strong>NeRF Model</strong>: The model predicts shape and color separately and uses positional encoding to capture fine details, making NeRF training more efficient and stable.</summary>
+<p>This NeRF MLP maps a 3D <strong>point</strong> <code>o</code> and <strong>viewing direction</strong> <code>d</code> to an <strong>RGB color</strong> and <strong>volume density</strong> (σ). Both inputs are first <strong>positional-encoded</strong> with multi-frequency sin/cos terms (L=10 for positions, L=4 for directions) to capture high-frequency detail. A <strong>position trunk</strong> (<code>block1</code>) produces features; a <strong>density head</strong> (<code>block2</code>) outputs σ (ReLU) and refined features. Those features are then fused with the <strong>direction encoding</strong> in a <strong>color head</strong> (<code>block3 → block4</code>), which predicts RGB in <strong>[0,1]</strong> via Sigmoid. Xavier initialization is used for all linear layers for stable training.</p>
+<pre><code>class NerfModel(nn.Module):
+    def __init__(self, embedding_dim_pos=10, embedding_dim_direction=4, hidden_dim=128):
+        super(NerfModel, self).__init__()
+        self.block1 = nn.Sequential(nn.Linear(embedding_dim_pos * 6 + 3, hidden_dim), nn.ReLU(),
+                                    nn.Linear(hidden_dim, hidden_dim), nn.ReLU(),
+                                    nn.Linear(hidden_dim, hidden_dim), nn.ReLU(),
+                                    nn.Linear(hidden_dim, hidden_dim), nn.ReLU(), )
+        # density estimation
+        self.block2 = nn.Sequential(nn.Linear(embedding_dim_pos * 6 + hidden_dim + 3, hidden_dim), nn.ReLU(),
+                                    nn.Linear(hidden_dim, hidden_dim), nn.ReLU(),
+                                    nn.Linear(hidden_dim, hidden_dim), nn.ReLU(),
+                                    nn.Linear(hidden_dim, hidden_dim + 1), )
+        # color estimation
+        self.block3 = nn.Sequential(nn.Linear(embedding_dim_direction * 6 + hidden_dim + 3, hidden_dim // 2), nn.ReLU(), )
+        self.block4 = nn.Sequential(nn.Linear(hidden_dim // 2, 3), nn.Sigmoid(), )
+        self.embedding_dim_pos = embedding_dim_pos
+        self.embedding_dim_direction = embedding_dim_direction
+        self.relu = nn.ReLU()
+    @staticmethod
+    def positional_encoding(x, L):
+        out = [x]
+        for j in range(L):
+            out.append(torch.sin(2 ** j * x))
+            out.append(torch.cos(2 ** j * x))
+        return torch.cat(out, dim=1)
+    def forward(self, o, d):
+        emb_x = self.positional_encoding(o, self.embedding_dim_pos) # emb_x: [batch_size, embedding_dim_pos * 6]
+        emb_d = self.positional_encoding(d, self.embedding_dim_direction) # emb_d: [batch_size, embedding_dim_direction * 6]
+        h = self.block1(emb_x) # h: [batch_size, hidden_dim]
+        tmp = self.block2(torch.cat((h, emb_x), dim=1)) # tmp: [batch_size, hidden_dim + 1]
+        h, sigma = tmp[:, :-1], self.relu(tmp[:, -1]) # h: [batch_size, hidden_dim], sigma: [batch_size]
+        h = self.block3(torch.cat((h, emb_d), dim=1)) # h: [batch_size, hidden_dim // 2]
+        c = self.block4(h) # c: [batch_size, 3]
+        return c, sigma</code></pre>
+</details>
+<details><summary><strong>Training &amp; Testing: </strong>The training loop repeatedly renders colors along camera rays, compares them to ground-truth images, and updates the NeRF model using gradient descent while periodically visualizing progress. The testing function renders full images by processing rays in small chunks for memory efficiency and saves reconstructed views to monitor NeRF training quality.</summary>
+<p>During training, the model samples batches of camera rays and renders predicted RGB values using volumetric ray marching through the NeRF network.<br/>The predicted colors are compared with ground-truth pixel values using a mean squared error loss, and the network parameters are updated via backpropagation.<br/>This process is repeated over multiple epochs with a learning-rate scheduler, while intermediate renderings are generated to monitor convergence and visual quality.</p>
+<p>During testing, the trained NeRF renders full-resolution images by evaluating rays corresponding to each pixel in the target view.<br/>To manage memory usage, rays are processed in small chunks and their predicted colors are accumulated to reconstruct the final image.<br/>The rendered images are periodically saved, allowing qualitative evaluation of reconstruction quality and training progress.</p>
+<pre><code>def train(nerf_model, optimizer, scheduler, train_loader, test_loader):
+    create output directory
+    initialize training_loss = []
+    for each epoch in total_epochs:
+        epoch_loss = []
+        for each batch in train_loader:
+            # 1. Load a batch of camera rays and their ground-truth RGB values
+            rays_o, rays_d, rgb_gt = batch['rays_o'], batch['rays_d'], batch['target_px_values']
+            # 2. Predict RGB along each ray using NeRF rendering
+            rgb_pred = render_rays(nerf_model, rays_o, rays_d, hn, hf, nb_bins)
+            # 3. Compute loss between predicted and true pixel colors
+            loss = MSE(rgb_pred, rgb_gt)
+            # 4. Backpropagation and optimization
+            optimizer.zero_grad()
+            loss.backward()
+            optimizer.step()
+            record batch loss
+        # 5. Update learning rate scheduler
+        scheduler.step()
+        # 6. Save training loss and render test images for visualization
+        training_loss.append(loss)
+        test(model=nerf_model, test_loader, output_dir)
+    return training_loss</code></pre>
+<pre><code>def test(hn, hf, dataset, chunk_size=10, nb_bins=192, H=400, W=400, epoch_idx = 0,
+         output="/content/drive/MyDrive/NeRF_Data_Repository/output", lr=5e-4):
+    """
+    Args:
+        hn: near plane distance
+        hf: far plane distance
+        dataset: dataset to render
+        chunk_size (int, optional): chunk size for memory efficiency. Defaults to 10.
+        img_index (int, optional): image index to render. Defaults to 0.
+        nb_bins (int, optional): number of bins for density estimation. Defaults to 192.
+        H (int, optional): image height. Defaults to 400.
+        W (int, optional): image width. Defaults to 400.
+    Returns:
+        None: None
+    """
+    idx = 0
+    for batch in dataset:
+      if idx == len(dataset):
+        break
+      ray_origins = batch['rays_o']
+      ray_directions = batch['rays_d']
+      data = []   # list of regenerated pixel values
+      for i in range(int(np.ceil(H / chunk_size))):   # iterate over chunks
+          # Get chunk of rays
+          ray_origins_ = ray_origins[i * W * chunk_size: (i + 1) * W * chunk_size].to(device)
+          ray_directions_ = ray_directions[i * W * chunk_size: (i + 1) * W * chunk_size].to(device)
+          regenerated_px_values = render_rays(model, ray_origins_, ray_directions_, hn=hn, hf=hf, nb_bins=nb_bins)
+          if (torch.any(regenerated_px_values &gt; 1)):
+            print("Test Not Normalized")
+          data.append(regenerated_px_values)
+      img = torch.cat(data).data.cpu().numpy().reshape(H, W, 3)
+      if np.any(img &gt; 1):
+        print("error")
+      if (idx % 25 == 0):
+        plt.figure()
+        plt.title("Test")
+        plt.imshow(img)
+        file_name = f'image_{idx}_epoch_{epoch_idx}_lr_{lr}.png'
+        save_path = f'{output}/{file_name}'
+        plt.savefig(save_path, bbox_inches='tight')
+        plt.close()
+      idx += 1</code></pre>
+</details>
+<h2>Result</h2>
+<div class="tbl"><table><tbody><tr><th>Metric</th><th>MAE [%]</th><th>RMSE [%]</th><th>PSNR [dB]</th></tr><tr><td>Error</td><td>1.33</td><td>3.11</td><td>29.1</td></tr></tbody></table></div>
+<details><summary>The lightweight NeRF achieves successful <strong>1.1–1.6% mean absolute pixel error</strong> and <strong>29–31 dB PSNR</strong> tomato crop images.</summary>
+<p><strong>Mean Absolute Error (MAE) </strong>used to measure the average absolute pixel-wise difference between the ground truth image and reconstructed image.</p>
+<div class="eq"><math display="block"><semantics><mrow><mi>M</mi><mi>A</mi><mi>E</mi><mo>=</mo><mfrac><mn>1</mn><mi>N</mi></mfrac><mrow><munderover><mo movablelimits="false">∑</mo><mrow><mi>i</mi><mo>=</mo><mn>1</mn></mrow><mi>N</mi></munderover></mrow><mrow><mo fence="true" form="prefix">|</mo><msub><mi>I</mi><mi>i</mi></msub><mo>−</mo><mover><msub><mi>I</mi><mi>i</mi></msub><mo stretchy="false" style="math-style:normal;math-depth:0;">^</mo></mover><mo fence="true" form="postfix">|</mo></mrow></mrow><annotation encoding="application/x-tex">MAE = \frac{1}{N}\sum_{i=1}^{N}\abs{I_i-\hat{I_i}}</annotation></semantics></math></div>
+<p><strong>Root Mean Squared Error (RMSE)</strong> measures the pixel outliers as it is sensitive to larger errors</p>
+<div class="eq"><math display="block"><semantics><mrow><mi>R</mi><mi>M</mi><mi>S</mi><mi>E</mi><mo>=</mo><msqrt><mrow><mi>M</mi><mi>S</mi><mi>E</mi></mrow></msqrt><mo>=</mo><msqrt><mrow><mfrac><mn>1</mn><mi>N</mi></mfrac><mrow><munderover><mo movablelimits="false">∑</mo><mrow><mi>i</mi><mo>=</mo><mn>1</mn></mrow><mi>N</mi></munderover></mrow><mo form="prefix" stretchy="false">(</mo><msub><mi>I</mi><mi>i</mi></msub><mo>−</mo><mover><msub><mi>I</mi><mi>i</mi></msub><mo stretchy="false" style="math-style:normal;math-depth:0;">^</mo></mover><msup><mo form="postfix" stretchy="false">)</mo><mn>2</mn></msup></mrow></msqrt></mrow><annotation encoding="application/x-tex">RMSE=\sqrt{MSE}=\sqrt{\frac{1}{N}\sum_{i=1}^{N}(I_i-\hat{I_i})^2}</annotation></semantics></math></div>
+<p><strong>Peak Signal-to-Noise Ratio (PSNR) </strong>estimates a logarithmic measure of reconstruction quality from MSE </p>
+<div class="eq"><math display="block"><semantics><mrow><mi>P</mi><mi>S</mi><mi>N</mi><mi>R</mi><mo>=</mo><mn>20</mn><mspace width="0.1667em"></mspace><msub><mi>log</mi><mn>10</mn></msub><mo>⁡</mo><mo form="prefix" stretchy="false">(</mo><mfrac><mrow><mi>M</mi><mi>A</mi><mi>X</mi></mrow><msqrt><mrow><mi>M</mi><mi>S</mi><mi>E</mi></mrow></msqrt></mfrac><mo form="postfix" stretchy="false">)</mo><mo separator="true">,</mo><mi>M</mi><mi>A</mi><mi>X</mi><mo>=</mo><mn>255</mn></mrow><annotation encoding="application/x-tex">PSNR = 20\log_{10}(\frac{MAX}{\sqrt{MSE}}), MAX = 255 </annotation></semantics></math></div>
+</details>
+<details><summary>View Examples</summary>
+<div class="pairs"><figure><img src="../../assets/img/nerf/01.webp" alt="Generated tomato plant, image 6" width="200" height="200" loading=lazy><figcaption>Generated Image 6</figcaption></figure>
+<figure><img src="../../assets/img/nerf/02.webp" alt="Original tomato plant, image 6" width="200" height="200" loading=lazy><figcaption>Original 6</figcaption></figure>
+<figure><img src="../../assets/img/nerf/03.webp" alt="Generated tomato plant, image 9" width="200" height="200" loading=lazy><figcaption>Generated Image 9</figcaption></figure>
+<figure><img src="../../assets/img/nerf/04.webp" alt="Original tomato plant, image 9" width="200" height="200" loading=lazy><figcaption>Original 9</figcaption></figure>
+<figure><img src="../../assets/img/nerf/05.webp" alt="Generated tomato plant, image 48" width="200" height="200" loading=lazy><figcaption>Generated Image 48</figcaption></figure>
+<figure><img src="../../assets/img/nerf/06.webp" alt="Original tomato plant, image 48" width="200" height="200" loading=lazy><figcaption>Original 48</figcaption></figure>
+</div>
+</details>
+<h2>Takeaways</h2>
+<ul>
+<li><strong>GPU Memory Optimization:</strong><br/>NeRF training consumed significant GPU memory due to the large number of ray samples. I optimized <strong>batch sizes</strong>, <strong>sampling bins</strong>, and <strong>ray batching logic</strong> to prevent out-of-memory errors while maintaining model fidelity.</li>
+<li><strong>Color Normalization Issues:</strong><br/>Some input images had inconsistent RGB value ranges, which caused unstable loss behavior. I added <strong>data normalization checks</strong> and preprocessing in the data loader to ensure all pixel values were scaled to <code>[0, 1]</code>.</li>
+<li><strong>Camera Pose Misalignment:</strong><br/>Misaligned 4×4 transformation matrices in the Blender dataset occasionally distorted 3D reconstructions. I resolved this by verifying pose consistency across frames and adjusting the <strong>pose-loading pipeline</strong> for accurate scene geometry.</li>
+</ul>
+<h2>Extensive Goal</h2>
+<p>During my time at the <strong>Distributed Autonomous Systems Lab (DASLab)</strong>, I proposed combining <strong>D-NeRF</strong> (Dynamic NeRF) and <strong>PaG-NeRF</strong> (Patch-based Generalizable NeRF) into a unified framework to improve both <strong>temporal adaptability</strong> and <strong>scene generalization</strong>. This approach aimed to extend NeRF’s capabilities from static scene reconstruction to <strong>dynamic, multi-environment perception</strong>, allowing robots to interpret and reconstruct time-varying scenes with higher efficiency and robustness.</p>
+<a href="https://claussmitt.com/pagnerf/">Pag-NeRF</a>
+<a href="https://www.albertpumarola.com/research/D-NeRF/index.html">D-NeRF</a>
+<p>PaG-NeRF improves <strong>generalization and training efficiency</strong> by learning NeRF representations from <strong>image patches</strong> rather than entire scenes. This allows the model to adapt quickly to new environments and viewpoints without retraining from scratch.</p>
+<p>D-NeRF extends the original NeRF framework to handle <strong>dynamic scenes</strong> by modeling how 3D points change over time. It learns both the spatial structure and <strong>temporal deformation</strong> of objects, enabling realistic reconstruction of moving scenes from 2D images.</p>
+<h2>Skills</h2>
+<p><strong>Programming:</strong> Python, PyTorch, Numpy, Matplotlib, PIL<br/><strong>Machine Learning:</strong> Deep Learning, Neural Network Implementation (MLP), Computer Vision<br/><strong>Tools:</strong> Google Colab, CUDA</p>
+</div>
+</article>
+</main>
+<script src="../../assets/site.js"></script>
+</body>
+</html>
